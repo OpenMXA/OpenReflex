@@ -214,23 +214,27 @@ namespace Reflex.Port.OriginalWorld
         // path (SetHeights / SetHeightsDelayLOD + SyncHeightmap) makes Unity re-cook a PhysX heightfield for every patch even with no
         // TerrainCollider (sampled: ~21% of a race frame) and recompute the LOD error metric. Physics is librxcore's; the CPU copy of the
         // heights (Terrain.SampleHeight: the onboard camera's ground check) keeps the build-time heights, a rut of at most +-gain.
+        // On Vulkan that texture is RG16 (R8G8_UNorm) instead: UnpackHeightmap reads (r + 256 g) / 257, so the low byte goes in r
+        // and the high byte in g. An RFloat patch would fill r alone and leave the ground at about 1/257 of its height: a pit under the rider.
         const float HeightmapScale = 32766f / 65535f;
+        static bool PackedHeightmap => Terrain.heightmapRenderTextureFormat == RenderTextureFormat.RG16;
         readonly System.Collections.Generic.Dictionary<long, (Texture2D cpu, RenderTexture gpu)> heightScratch = new System.Collections.Generic.Dictionary<long, (Texture2D, RenderTexture)>();
         // The patch is read straight from the mirror into the scratch texture's pixels (rows flipped: texture row H-1-r is grid row Z0+r),
         // once per sample; the scratch is Bucket-sized and only its [0,W) x [0,H) corner is copied into the heightmap.
         void UploadHeights(int W, int H, int X0, int Z0, int n)
         {
             int SW = Bucket(W), SH = Bucket(H);
+            bool packed = PackedHeightmap;
             long key = ((long)SW << 32) | (uint)SH;
             if (!heightScratch.TryGetValue(key, out var scratch))
             {
                 if (heightScratch.Count > 64) ReleaseHeightScratch();
-                scratch = (new Texture2D(SW, SH, TextureFormat.RFloat, false, true) { name = "Height patch" },
+                scratch = (new Texture2D(SW, SH, packed ? TextureFormat.RG16 : TextureFormat.RFloat, false, true) { name = "Height patch", filterMode = FilterMode.Point },
                            new RenderTexture(SW, SH, 0, Terrain.heightmapRenderTextureFormat, RenderTextureReadWrite.Linear) { name = "Height patch (heightmap format)" });
                 heightScratch[key] = scratch;
             }
-            var px = scratch.cpu.GetPixelData<float>(0);
-            FillRows(px, mirror, W, H, X0, Z0, n, SW);
+            if (packed) FillRowsPacked(scratch.cpu.GetPixelData<ushort>(0), mirror, W, H, X0, Z0, n, SW);
+            else FillRows(scratch.cpu.GetPixelData<float>(0), mirror, W, H, X0, Z0, n, SW);
             scratch.cpu.Apply(false, false);
             Graphics.Blit(scratch.cpu, scratch.gpu);
             var previous = RenderTexture.active;
@@ -259,6 +263,17 @@ namespace Reflex.Port.OriginalWorld
                 {
                     float* d = dst + (H - 1 - r) * SW, s = src + (Z0 + r) * n + X0;
                     for (int c = 0; c < W; c++) d[c] = s[c] * HeightmapScale;
+                }
+        }
+        // The same rows for an RG16 heightmap: a little-endian ushort is the texel's r (low byte) and g (high byte).
+        static unsafe void FillRowsPacked(Unity.Collections.NativeArray<ushort> px, float[] m, int W, int H, int X0, int Z0, int n, int SW)
+        {
+            ushort* dst = (ushort*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(px);
+            fixed (float* src = m)
+                for (int r = 0; r < H; r++)
+                {
+                    ushort* d = dst + (H - 1 - r) * SW; float* s = src + (Z0 + r) * n + X0;
+                    for (int c = 0; c < W; c++) d[c] = (ushort)(Mathf.Clamp01(s[c] * HeightmapScale) * 65535f + 0.5f);
                 }
         }
 
